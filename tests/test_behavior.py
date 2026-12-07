@@ -8,6 +8,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
+import paramiko
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import main
@@ -28,6 +30,51 @@ class FixedDateTime(datetime):
 
 
 class BehaviorRegressionTests(unittest.TestCase):
+    def test_sftp_key_size_validation(self):
+        fetcher = Fetcher.__new__(Fetcher)
+        fetcher.hostname = "sftp.example.com"
+        fetcher.port = 22
+        fetcher.username = "test"
+        fetcher.path_to_key = "test-key"
+        fetcher.key_passphrase = ""
+        fetcher.bip_name = "TEST"
+        fetcher.remote_path = "/REPORTS"
+        fetcher.target_file_type = ".csv"
+        fetcher.email_sender = MagicMock()
+
+        for key_class, bits, expected_status in (
+            (paramiko.RSAKey, 4096, "no_files"),
+            (paramiko.RSAKey, 2048, "failed"),
+            (paramiko.Ed25519Key, 256, "no_files"),
+        ):
+            key = MagicMock(spec_set=key_class)
+            key.get_bits.return_value = bits
+            with (
+                self.subTest(key_class=key_class.__name__, bits=bits),
+                patch.object(paramiko, "SSHClient") as ssh,
+                patch.object(paramiko.RSAKey, "from_private_key_file") as load_rsa,
+                patch.object(
+                    paramiko.Ed25519Key, "from_private_key_file", return_value=key
+                ),
+            ):
+                if key_class is paramiko.RSAKey:
+                    load_rsa.return_value = key
+                else:
+                    load_rsa.side_effect = paramiko.SSHException("Not an RSA key")
+
+                client = ssh.return_value
+                client.open_sftp.return_value.listdir.return_value = []
+                summary = fetcher.fetch_files()
+
+                self.assertEqual(summary.status, expected_status)
+                if expected_status == "failed":
+                    client.connect.assert_not_called()
+                else:
+                    client.connect.assert_called_once()
+                    self.assertIs(client.connect.call_args.kwargs["pkey"], key)
+                if key_class is paramiko.Ed25519Key:
+                    key.get_bits.assert_not_called()
+
     def test_public_model_exports_are_unchanged(self):
         self.assertIsNotNone(BIPSummary)
         self.assertIsNotNone(EmailConfig)
